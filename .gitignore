@@ -1,0 +1,9 @@
+dist/
+downloads/
+upstream/
+*.zip
+*.exe
+*.pdb
+*.log
+.DS_Store
+Thumbs.db
