@@ -276,9 +276,8 @@ jobs:
         with:
           name: ${{ env.PKG_NAME }}
           path: |
-            dist/${{ env.PKG_NAME }}.zip
-            dist/zerotier-one_arm64.exe
-            dist/zerotier_desktop_ui.exe
+            dist/*.zip
+            dist/*.exe
             dist/SHA256SUMS.txt
           retention-days: 90
 
@@ -297,40 +296,42 @@ jobs:
           }
 
           $releaseTitle = "ZeroTier One $($env:ZT_VERSION) (Windows ARM64)"
-          $checksums = Get-Content "dist\SHA256SUMS.txt" -Raw
+          $checksums = (Get-Content "dist\SHA256SUMS.txt" -Raw).Trim()
+          $bt = '`'
+          $fence = '```'
 
-          $notes = @"
-## Native Windows ARM64 Build of ZeroTier One $($env:ZT_VERSION)
-
-Built natively on GitHub Actions ``windows-11-arm`` (MSVC ``$($env:PLATFORM_TOOLSET)`` + Rust ``aarch64-pc-windows-msvc``).
-
-### Upstream Sources
-- **ZeroTierOne**: ``zerotier/ZeroTierOne`` @ ``$($env:ZT_REF)`` (``$($env:ZT_SHA)``)
-- **DesktopUI**: ``zerotier/DesktopUI`` @ ``$($env:UI_REF)`` (``$($env:UI_SHA)``)
-- **TAP Driver**: Official Microsoft-signed ARM64 ``zttap300.sys`` bundled from upstream ``ext/bin/tap-windows-ndis6/arm64/``
-
-### Package Contents (``$($env:PKG_NAME).zip``)
-- ``zerotier-one_arm64.exe`` — Native ARM64 (``0xAA64``) ZeroTier One service/daemon & CLI
-- ``zerotier_desktop_ui.exe`` — Native ARM64 (``0xAA64``) ZeroTier Desktop Tray UI
-- ``driver-arm64/zttap300.{sys,inf,cat}`` — Official signed ARM64 TAP network driver
-- ``zerotier-cli.bat`` / ``zerotier-idtool.bat`` — CLI wrappers
-- ``install-arm64.ps1`` / ``uninstall-arm64.ps1`` — Administrator install/upgrade & uninstall scripts
-
-### Quick Install / Upgrade (Run PowerShell as Administrator)
-``````powershell
-Expand-Archive .\$($env:PKG_NAME).zip -DestinationPath .\ZeroTierOne-ARM64
-cd .\ZeroTierOne-ARM64
-powershell -ExecutionPolicy Bypass -File .\install-arm64.ps1
-``````
-
-### SHA256 Checksums
-``````
-$($checksums.Trim())
-``````
-"@
+          $noteLines = @(
+            "## Native Windows ARM64 Build of ZeroTier One $($env:ZT_VERSION)",
+            "",
+            "Built natively on GitHub Actions ${bt}windows-11-arm${bt} (MSVC ${bt}$($env:PLATFORM_TOOLSET)${bt} + Rust ${bt}aarch64-pc-windows-msvc${bt}).",
+            "",
+            "### Upstream Sources",
+            "- **ZeroTierOne**: ${bt}zerotier/ZeroTierOne${bt} @ ${bt}$($env:ZT_REF)${bt} (${bt}$($env:ZT_SHA)${bt})",
+            "- **DesktopUI**: ${bt}zerotier/DesktopUI${bt} @ ${bt}$($env:UI_REF)${bt} (${bt}$($env:UI_SHA)${bt})",
+            "- **TAP Driver**: Official Microsoft-signed ARM64 ${bt}zttap300.sys${bt} bundled from upstream ${bt}ext/bin/tap-windows-ndis6/arm64/${bt}",
+            "",
+            "### Package Contents (${bt}$($env:PKG_NAME).zip${bt})",
+            "- ${bt}zerotier-one_arm64.exe${bt} — Native ARM64 (${bt}0xAA64${bt}) ZeroTier One service/daemon & CLI",
+            "- ${bt}zerotier_desktop_ui.exe${bt} — Native ARM64 (${bt}0xAA64${bt}) ZeroTier Desktop Tray UI",
+            "- ${bt}driver-arm64/zttap300.{sys,inf,cat}${bt} — Official signed ARM64 TAP network driver",
+            "- ${bt}zerotier-cli.bat${bt} / ${bt}zerotier-idtool.bat${bt} — CLI wrappers",
+            "- ${bt}install-arm64.ps1${bt} / ${bt}uninstall-arm64.ps1${bt} — Administrator install/upgrade & uninstall scripts",
+            "",
+            "### Quick Install / Upgrade (Run PowerShell as Administrator)",
+            "${fence}powershell",
+            "Expand-Archive .\$($env:PKG_NAME).zip -DestinationPath .\ZeroTierOne-ARM64",
+            "cd .\ZeroTierOne-ARM64",
+            "powershell -ExecutionPolicy Bypass -File .\install-arm64.ps1",
+            "${fence}",
+            "",
+            "### SHA256 Checksums",
+            "${fence}",
+            $checksums,
+            "${fence}"
+          )
 
           $notesFile = "dist\release-notes.md"
-          $notes | Out-File -FilePath $notesFile -Encoding utf8
+          ($noteLines -join "`n") | Out-File -FilePath $notesFile -Encoding utf8
 
           $assets = @(
             "dist\$($env:PKG_NAME).zip",
