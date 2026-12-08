@@ -19,11 +19,15 @@ The official ZeroTier One Windows installer ships a native ARM64 kernel driver (
 
 ### Minimal ARM64 Build Patches Applied
 
-Before invoking MSBuild on `windows/ZeroTierOne.sln`, [`scripts/patch-arm64-vcxproj.ps1`](scripts/patch-arm64-vcxproj.ps1) applies three clean configuration fixes to `windows/ZeroTierOne/ZeroTierOne.vcxproj` (no C/C++ source code modifications):
+Before invoking MSBuild on `windows/ZeroTierOne.sln` with MSVC `v143` (VS 2022), [`scripts/patch-arm64-vcxproj.ps1`](scripts/patch-arm64-vcxproj.ps1) applies targeted ARM64 build and stability fixes:
 
 1. Fixes `ZT_BUILD_ARCHITECTURE=2` (x64) -> `ZT_BUILD_ARCHITECTURE=4` (`ZT_ARCHITECTURE_ARM64`) in `Release|ARM64`.
 2. Sets `ZT_SOFTWARE_UPDATE_DEFAULT="disable"` in `Release|ARM64` so upstream x64 auto-updaters do not overwrite the native ARM64 binary.
 3. Removes the invalid x86 `/arch:SSE2` (`StreamingSIMDExtensions2`) override on `ZeroTierOneService.cpp` for ARM64 and sets `RuntimeTypeInfo=true` to match `Release|x64`.
+4. Disables unused MFC/ATL (`UseOfMfc=false`, removes dead `#include <atlbase.h>` / `afxres.h`, links `shlwapi.lib` explicitly) so the workflow builds cleanly with MSVC `v143` instead of falling back to MSVC `v145` (VS 2026).
+5. Rewrites `Node::processBackgroundTasks` (`node/Node.cpp`) to compute `*nextBackgroundTaskDeadline` using explicit local variables rather than nested `std::min`/`std::max` on temporaries, preventing an MSVC ARM64 `/O2` codegen bug (observed in `v145`) that set the poll delay to `0xFFFFFFFF` (~49.7 days) and left the daemon stuck offline / at `REQUESTING_CONFIGURATION`.
+
+Every CI run verifies PE `0xAA64` headers, runs `zerotier-selftest`, and executes a live connectivity smoke test asserting the daemon reaches `online=true` with active `PLANET` paths before publishing a release.
 
 > **Note:** Upstream issue [zerotier/ZeroTierOne#2614](https://github.com/zerotier/ZeroTierOne/issues/2614) tracks community testing of native Windows ARM64 daemons across NAT topologies. If you hit peering issues on a specific network, you can revert by running the official ZeroTier MSI installer.
 

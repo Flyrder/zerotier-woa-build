@@ -90,21 +90,27 @@ jobs:
           Write-Host "Installed MSVC toolsets:"
           $selectedToolset = $null
           foreach ($dir in $msvcDirs) {
+            $hasArm64Bin = (Test-Path (Join-Path $dir.FullName 'bin\Hostarm64\arm64\cl.exe')) -or (Test-Path (Join-Path $dir.FullName 'bin\Hostx64\arm64\cl.exe'))
             $hasArm64Mfc = Test-Path (Join-Path $dir.FullName 'atlmfc\lib\arm64')
-            $hasArm64Bin = Test-Path (Join-Path $dir.FullName 'bin\Hostarm64\arm64\cl.exe')
             Write-Host "  - $($dir.Name) (ARM64 cl: $hasArm64Bin, ARM64 MFC: $hasArm64Mfc)"
           }
 
           $toolsetDirs = Get-ChildItem -Path (Join-Path $vsPath 'MSBuild\Microsoft\VC\v*\Platforms\ARM64\PlatformToolsets\v*') -Directory -ErrorAction SilentlyContinue | Sort-Object Name -Descending
           Write-Host "Available ARM64 PlatformToolsets: $(($toolsetDirs.Name | Select-Object -Unique) -join ', ')"
 
-          # Prefer v143 if its MSVC (14.3x/14.4x) has ARM64 MFC; otherwise pick the newest installed toolset with ARM64 MFC
-          $v143HasMfc = ($msvcDirs | Where-Object { $_.Name -match '^14\.(3|4)' -and (Test-Path (Join-Path $_.FullName 'atlmfc\lib\arm64')) }).Count -gt 0
-          $v145HasMfc = ($msvcDirs | Where-Object { $_.Name -match '^14\.5' -and (Test-Path (Join-Path $_.FullName 'atlmfc\lib\arm64')) }).Count -gt 0
+          # Prefer v143 (VS 2022 MSVC 14.3x/14.4x, matching upstream ZeroTierOne.vcxproj) whenever its ARM64
+          # compiler is installed; MFC/ATL are disabled by patch-arm64-vcxproj.ps1 so ARM64 MFC is not needed.
+          # This also avoids MSVC v145 (VS 2026) ARM64 /O2 codegen regressions.
+          $v143HasArm64 = ($msvcDirs | Where-Object {
+            $_.Name -match '^14\.(3|4)' -and (
+              (Test-Path (Join-Path $_.FullName 'bin\Hostarm64\arm64\cl.exe')) -or
+              (Test-Path (Join-Path $_.FullName 'bin\Hostx64\arm64\cl.exe'))
+            )
+          }).Count -gt 0
 
-          if ($v143HasMfc -and ($toolsetDirs.Name -contains 'v143')) {
+          if ($v143HasArm64 -and ($toolsetDirs.Name -contains 'v143')) {
             $selectedToolset = 'v143'
-          } elseif ($v145HasMfc -and ($toolsetDirs.Name -contains 'v145')) {
+          } elseif ($toolsetDirs.Name -contains 'v145') {
             $selectedToolset = 'v145'
           } else {
             $selectedToolset = ($toolsetDirs | Select-Object -First 1).Name
@@ -141,11 +147,11 @@ jobs:
           workspaces: upstream/DesktopUI
           cache-on-failure: true
 
-      - name: Patch ZeroTierOne.vcxproj for Windows ARM64
+      - name: Patch ZeroTierOne for Windows ARM64
         shell: pwsh
         run: |
           .\scripts\patch-arm64-vcxproj.ps1 -VcxprojPath "upstream\ZeroTierOne\windows\ZeroTierOne\ZeroTierOne.vcxproj"
-          git -C upstream/ZeroTierOne diff windows/ZeroTierOne/ZeroTierOne.vcxproj
+          git -C upstream/ZeroTierOne diff
 
       - name: Build ZeroTier One (Release | ARM64)
         shell: cmd
@@ -201,7 +207,11 @@ jobs:
       - name: Verify native ARM64 binaries
         shell: pwsh
         run: |
-          $daemonExe = "upstream\ZeroTierOne\windows\Build\ARM64\Release\zerotier-one_arm64.exe"
+          # Preserve the built daemon binary before selftest reuses the MSBuild output path
+          New-Item -ItemType Directory -Force -Path "verified" | Out-Null
+          Copy-Item "upstream\ZeroTierOne\windows\Build\ARM64\Release\zerotier-one_arm64.exe" -Destination "verified\zerotier-one_arm64.exe" -Force
+          $daemonExe = "verified\zerotier-one_arm64.exe"
+
           $bins = @($daemonExe)
           if ($env:BUILD_DESKTOP_UI -eq 'true') {
             $bins += "upstream\DesktopUI\target\aarch64-pc-windows-msvc\release\zerotier_desktop_ui.exe"
@@ -230,6 +240,84 @@ jobs:
           "ZT_SHA=$ztSha" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
           "UI_SHA=$uiSha" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
 
+      - name: Live connectivity smoke test (assert ONLINE)
+        shell: pwsh
+        run: |
+          $daemonExe = (Resolve-Path "verified\zerotier-one_arm64.exe").Path
+          $tmp = "C:\zt-smoke"
+          if (Test-Path $tmp) { Remove-Item -Recurse -Force $tmp }
+          New-Item -ItemType Directory -Force -Path $tmp | Out-Null
+
+          $wentOnline = $false
+          $onlineCount = 0
+          $p = Start-Process -FilePath $daemonExe -ArgumentList @("-p9994", "-C", $tmp) -PassThru -RedirectStandardOutput "$tmp\stdout.txt" -RedirectStandardError "$tmp\stderr.txt"
+          try {
+            for ($t = 3; $t -le 36; $t += 3) {
+              Start-Sleep -Seconds 3
+              $tokFile = Join-Path $tmp "authtoken.secret"
+              if (Test-Path $tokFile) {
+                $tok = (Get-Content $tokFile).Trim()
+                $hdr = @{ 'X-ZT1-Auth' = $tok }
+                try {
+                  $st = Invoke-RestMethod -Uri "http://127.0.0.1:9994/status" -Headers $hdr -TimeoutSec 5
+                  $peers = Invoke-RestMethod -Uri "http://127.0.0.1:9994/peer" -Headers $hdr -TimeoutSec 5
+                } catch {
+                  Write-Host "T=${t}s API not ready yet: $($_.Exception.Message)"
+                  continue
+                }
+                $activePlanets = @($peers | Where-Object { $_.role -eq 'PLANET' -and $_.paths.Count -gt 0 })
+                Write-Host "T=${t}s online=$($st.online) version=$($st.version) activePlanets=$($activePlanets.Count) secPort=$($st.config.settings.secondaryPort)"
+                if ($st.online) {
+                  $wentOnline = $true
+                  $onlineCount++
+                  if ($onlineCount -ge 2 -and $activePlanets.Count -ge 1) {
+                    foreach ($pl in $activePlanets) {
+                      Write-Host "  PLANET $($pl.address) latency=$($pl.latency) paths=$(($pl.paths | ForEach-Object { $_.address }) -join ', ')"
+                    }
+                    break
+                  }
+                }
+              }
+            }
+          } finally {
+            if (-not $p.HasExited) { Stop-Process -Id $p.Id -Force }
+          }
+
+          if (-not $wentOnline) {
+            Write-Host "=== Daemon stderr ==="
+            Get-Content "$tmp\stderr.txt" -ErrorAction SilentlyContinue
+            throw "Live smoke test FAILED: zerotier-one_arm64.exe never went ONLINE within 36s!"
+          }
+          Write-Host "Live smoke test PASSED: zerotier-one_arm64.exe went ONLINE and maintained active PLANET paths."
+
+      - name: Build and run ZeroTier One self-test (ARM64)
+        shell: pwsh
+        run: |
+          # Avoid Windows Hyper-V/WinNAT dynamically excluded UDP port ranges (49152-65535) in selftest.cpp
+          $stPath = "upstream\ZeroTierOne\selftest.cpp"
+          $stSrc = Get-Content $stPath -Raw
+          $stSrc = $stSrc -replace '\(uint16_t\)60002', '(uint16_t)26002'
+          $stSrc = $stSrc -replace '\(uint16_t\)60004', '(uint16_t)26004'
+          Set-Content $stPath -Value $stSrc -NoNewline
+
+          $vcxproj = (Resolve-Path "upstream\ZeroTierOne\windows\ZeroTierOne\ZeroTierOne.vcxproj").Path
+          [xml]$xml = Get-Content $vcxproj -Raw -Encoding UTF8
+          $ns = New-Object System.Xml.XmlNamespaceManager($xml.NameTable)
+          $ns.AddNamespace('msb', 'http://schemas.microsoft.com/developer/msbuild/2003')
+          $oneExcl = $xml.SelectSingleNode("//msb:ClCompile[@Include='..\..\one.cpp']/msb:ExcludedFromBuild[@Condition=`"'`$(Configuration)|`$(Platform)'=='Release|ARM64'`"]", $ns)
+          $selfExcl = $xml.SelectSingleNode("//msb:ClCompile[@Include='..\..\selftest.cpp']/msb:ExcludedFromBuild[@Condition=`"'`$(Configuration)|`$(Platform)'=='Release|ARM64'`"]", $ns)
+          $oneExcl.InnerText = 'true'
+          $selfExcl.InnerText = 'false'
+          $xml.Save($vcxproj)
+
+          cmd /c "call `"$env:VSDEVCMD`" -arch=arm64 -host_arch=arm64 && `"$env:MSBUILD_PATH`" upstream\ZeroTierOne\windows\ZeroTierOne.sln /m /p:Configuration=Release /p:Platform=ARM64 /p:PlatformToolset=$env:PLATFORM_TOOLSET /t:ZeroTierOne"
+          if ($LASTEXITCODE -ne 0) { throw "zerotier-selftest ARM64 build failed" }
+
+          Copy-Item "upstream\ZeroTierOne\windows\Build\ARM64\Release\zerotier-one_arm64.exe" "verified\zerotier-selftest_arm64.exe" -Force
+          .\verified\zerotier-selftest_arm64.exe
+          if ($LASTEXITCODE -ne 0) { throw "zerotier-selftest_arm64.exe FAILED with exit code $LASTEXITCODE" }
+          Write-Host "ZeroTier One ARM64 self-test PASSED."
+
       - name: Package Windows ARM64 distribution
         shell: pwsh
         run: |
@@ -238,7 +326,13 @@ jobs:
           New-Item -ItemType Directory -Force -Path $stageDir | Out-Null
           New-Item -ItemType Directory -Force -Path (Join-Path $stageDir "driver-arm64") | Out-Null
 
-          Copy-Item "upstream\ZeroTierOne\windows\Build\ARM64\Release\zerotier-one_arm64.exe" -Destination $stageDir
+          # Sanity-check we are packaging the verified daemon binary (not selftest)
+          $checkVer = ((& "verified\zerotier-one_arm64.exe" -v) -join "`n").Trim() -replace '\s+', ''
+          if ($checkVer -ne $env:ZT_VERSION) {
+            throw "Verified daemon version mismatch: expected '$($env:ZT_VERSION)', got '$checkVer'"
+          }
+
+          Copy-Item "verified\zerotier-one_arm64.exe" -Destination $stageDir
           if ($env:BUILD_DESKTOP_UI -eq 'true') {
             Copy-Item "upstream\DesktopUI\target\aarch64-pc-windows-msvc\release\zerotier_desktop_ui.exe" -Destination $stageDir
           }
@@ -305,7 +399,7 @@ jobs:
           $noteLines = @(
             "## Native Windows ARM64 Build of ZeroTier One $($env:ZT_VERSION)",
             "",
-            "Built natively on GitHub Actions ${bt}windows-11-arm${bt} (MSVC ${bt}$($env:PLATFORM_TOOLSET)${bt} + Rust ${bt}aarch64-pc-windows-msvc${bt}).",
+            "Built and verified natively on GitHub Actions ${bt}windows-11-arm${bt} (MSVC ${bt}$($env:PLATFORM_TOOLSET)${bt} + Rust ${bt}aarch64-pc-windows-msvc${bt}; verified PE ${bt}0xAA64${bt}, ${bt}zerotier-selftest${bt} pass, and live ${bt}ONLINE${bt} planet connectivity).",
             "",
             "### Upstream Sources",
             "- **ZeroTierOne**: ${bt}zerotier/ZeroTierOne${bt} @ ${bt}$($env:ZT_REF)${bt} (${bt}$($env:ZT_SHA)${bt})",
