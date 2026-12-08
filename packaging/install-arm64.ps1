@@ -72,13 +72,7 @@ Write-Host "Installing CLI wrappers to $appDir..."
 Copy-Item -LiteralPath $cliBatSrc -Destination (Join-Path $appDir 'zerotier-cli.bat') -Force
 Copy-Item -LiteralPath $idBatSrc  -Destination (Join-Path $appDir 'zerotier-idtool.bat') -Force
 
-# If an official x86 Program Files directory exists from a prior MSI install, update its CLI bat wrappers too
 $legacyAppDir = Join-Path ${env:ProgramFiles(x86)} 'ZeroTier\One'
-if ($legacyAppDir -and (Test-Path -LiteralPath $legacyAppDir)) {
-    Write-Host "Updating legacy CLI wrappers in $legacyAppDir..."
-    Copy-Item -LiteralPath $cliBatSrc -Destination (Join-Path $legacyAppDir 'zerotier-cli.bat') -Force
-    Copy-Item -LiteralPath $idBatSrc  -Destination (Join-Path $legacyAppDir 'zerotier-idtool.bat') -Force
-}
 
 $installedUi = $false
 if (-not $NoUI -and (Test-Path -LiteralPath $uiSrc)) {
@@ -97,14 +91,11 @@ if (-not $NoUI -and (Test-Path -LiteralPath $uiSrc)) {
 }
 
 Write-Host "Configuring Windows service '$serviceName'..."
-$quotedBinPath = "`"$daemonDst`""
 if ($existingSvc) {
-    & sc.exe config $serviceName binPath= $quotedBinPath start= auto | Out-Null
+    & sc.exe config $serviceName binPath= "`"$daemonDst`"" start= auto | Out-Null
     if ($LASTEXITCODE -ne 0) { throw "sc.exe config failed with exit code $LASTEXITCODE" }
 } else {
-    & sc.exe create $serviceName binPath= $quotedBinPath start= auto DisplayName= "ZeroTier One" | Out-Null
-    if ($LASTEXITCODE -ne 0) { throw "sc.exe create failed with exit code $LASTEXITCODE" }
-    & sc.exe description $serviceName "Ethernet Virtualization Service" | Out-Null
+    New-Service -Name $serviceName -BinaryPathName "`"$daemonDst`"" -DisplayName 'ZeroTier One' -StartupType Automatic -Description 'Ethernet Virtualization Service' | Out-Null
     & sc.exe failure $serviceName reset= 86400 actions= restart/5000/restart/5000/restart/5000 | Out-Null
 }
 
@@ -117,11 +108,15 @@ if (-not (Get-NetFirewallRule -DisplayName 'ZeroTier UDP/9993 In' -ErrorAction S
     New-NetFirewallRule -DisplayName 'ZeroTier UDP/9993 In' -Direction Inbound -Protocol UDP -LocalPort 9993 -Action Allow -Profile Any -Group 'ZeroTierOne' | Out-Null
 }
 
-Write-Host "Ensuring $appDir is in system PATH..."
+Write-Host "Ensuring $appDir takes precedence in system PATH..."
 $machinePath = [Environment]::GetEnvironmentVariable('Path', 'Machine')
-$pathEntries = $machinePath -split ';' | Where-Object { $_ -ne '' }
-if ($pathEntries -notcontains $appDir) {
-    [Environment]::SetEnvironmentVariable('Path', "$appDir;$machinePath", 'Machine')
+$pathEntries = @($machinePath -split ';' | Where-Object { $_ -ne '' })
+$cleanEntries = @($pathEntries | Where-Object { $_ -ine $appDir })
+$appIndex = [Array]::FindIndex($pathEntries, [Predicate[string]]{ param($x) $x -ieq $appDir })
+$legacyIndex = if ($legacyAppDir) { [Array]::FindIndex($pathEntries, [Predicate[string]]{ param($x) $x -ieq $legacyAppDir }) } else { -1 }
+if ($appIndex -lt 0 -or ($legacyIndex -ge 0 -and $appIndex -gt $legacyIndex)) {
+    $newPath = (@($appDir) + $cleanEntries) -join ';'
+    [Environment]::SetEnvironmentVariable('Path', $newPath, 'Machine')
 }
 
 if (-not $NoStart) {

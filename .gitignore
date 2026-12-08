@@ -1,6 +1,7 @@
 dist/
 downloads/
 upstream/
+ZeroTierOne-ARM64/
 *.zip
 *.exe
 *.pdb
